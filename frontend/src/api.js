@@ -18,6 +18,7 @@ async function request(path, options = {}) {
   try {
     res = await fetch(BASE + path, {
       ...options,
+      credentials: "same-origin",
       headers: { "Content-Type": "application/json", "X-User-Id": userId(), ...(options.headers || {}) },
     });
   } catch {
@@ -40,6 +41,10 @@ const json = async (path, options) => (await request(path, options)).json();
 const post = (path, body) => json(path, { method: "POST", body: JSON.stringify(body) });
 
 export const api = {
+  register: (body) => post("/auth/register", body),
+  login: (body) => post("/auth/login", body),
+  currentUser: () => json("/auth/me"),
+  logout: () => post("/auth/logout", {}),
   chat: (body) => post("/chat", body),
   explain: (body) => post("/explain", body),
   suggestTopics: (body) => post("/topics/suggest", body),

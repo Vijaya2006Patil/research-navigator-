@@ -1,12 +1,12 @@
 # Research Navigator - Student Research Guidance Platform
 
-Six pages: **Home, Learn, Topic Finder, My Plan, Library, Saved Plans**, with an **AI chatbot on every page**.
+Core pages: **Home, Learn, Topic Finder, My Plan, Library, and Saved Plans**, with **login and account creation** and an **AI chatbot on every page**.
 
 | Part | Technology |
 |---|---|
 | Frontend | React.js (Vite), HTML5, CSS3, JavaScript |
 | Backend | Python Flask (REST API) |
-| Database | MongoDB (saved plans), with local SQLite fallback |
+| Database | MongoDB (saved plans), with local SQLite fallback; SQLite for local accounts |
 | AI | Google Gemini API (chatbot, level-based explanations, personalised plans) |
 | Papers | OpenAlex API |
 | Plan PDF | ReportLab (server side) |
@@ -40,6 +40,10 @@ Vite forwards `/api` to Flask, so no extra setup is needed. For production set `
 |---|---|---|
 | POST | /api/chat | Chatbot answer (Gemini; adds real OpenAlex papers when you ask about papers) |
 | POST | /api/explain | Level-based AI explanation for the Learn page |
+| POST | /api/auth/register | Create an account and sign in |
+| POST | /api/auth/login | Sign in to an existing account |
+| GET | /api/auth/me | Get the current signed-in account |
+| POST | /api/auth/logout | Sign out |
 | POST | /api/topics/suggest | Suggest focused research topics, keywords, and prerequisite skills |
 | POST | /api/plan/generate | Personalised roadmap from domain, title, problem, level, goal, weeks |
 | POST | /api/plan/pdf | Plan as a PDF download |
@@ -48,7 +52,7 @@ Vite forwards `/api` to Flask, so no extra setup is needed. For production set `
 | POST / GET | /api/plans | Save / list saved plans (MongoDB or SQLite fallback) |
 | DELETE | /api/plans/<id> | Delete a saved plan |
 
-Saved plans are linked to a random id kept in the browser (`X-User-Id` header). There is no login; add authentication if you need accounts. If MongoDB is unavailable, the backend automatically stores plans in `backend/plans.sqlite3`.
+All main app pages require a signed-in account; only login and account creation are available before signing in. Account passwords are stored as salted PBKDF2 hashes; sessions use HTTP-only cookies. Accounts and sessions are stored in `backend/plans.sqlite3`, while saved plans use MongoDB when available and otherwise the same local SQLite database. For deployment, use persistent storage and a shared database suitable for your hosting environment. Accounts currently have no email verification or password-recovery flow. Plans created before logging in remain under that browser's guest id and are not automatically moved into an account.
 
 ## 5. Git and GitHub
 ```bash

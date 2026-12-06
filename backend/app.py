@@ -5,10 +5,12 @@ Uses MongoDB (plans), Google Gemini (AI chat + plan generation)
 and OpenAlex (real research papers).
 """
 import datetime
+import hashlib
 import io
 import json
 import os
 import re
+import secrets
 import sqlite3
 import uuid
 from xml.sax.saxutils import escape
@@ -51,6 +53,9 @@ except PyMongoError as err:
     PLAN_STORAGE = "sqlite"
 
 SQLITE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "plans.sqlite3")
+AUTH_SESSION_DAYS = 30
+AUTH_COOKIE = "rn_session"
+PASSWORD_ITERATIONS = 600_000
 
 
 def init_sqlite():
@@ -63,10 +68,88 @@ def init_sqlite():
                 data TEXT NOT NULL
             )"""
         )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS accounts (
+                id TEXT PRIMARY KEY,
+                email TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS auth_sessions (
+                token_hash TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                FOREIGN KEY(user_id) REFERENCES accounts(id) ON DELETE CASCADE
+            )"""
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS auth_sessions_user_id ON auth_sessions(user_id)")
 
 
-if PLAN_STORAGE == "sqlite":
-    init_sqlite()
+init_sqlite()
+
+
+def hash_password(password, salt=None):
+    salt = salt or secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PASSWORD_ITERATIONS)
+    return f"{salt.hex()}:{digest.hex()}"
+
+
+def verify_password(password, password_hash):
+    try:
+        salt_hex, digest_hex = password_hash.split(":", 1)
+        expected = bytes.fromhex(digest_hex)
+        actual = bytes.fromhex(hash_password(password, bytes.fromhex(salt_hex)).split(":", 1)[1])
+    except (ValueError, TypeError):
+        return False
+    return secrets.compare_digest(actual, expected)
+
+
+def authenticated_user():
+    token = request.cookies.get(AUTH_COOKIE, "")
+    if not token:
+        return None
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    with sqlite3.connect(SQLITE_PATH) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            """SELECT accounts.id, accounts.email
+               FROM auth_sessions JOIN accounts ON accounts.id = auth_sessions.user_id
+               WHERE auth_sessions.token_hash = ? AND auth_sessions.expires_at > ?""",
+            (token_hash, now),
+        ).fetchone()
+        if row:
+            return {"id": row["id"], "email": row["email"]}
+        conn.execute("DELETE FROM auth_sessions WHERE token_hash = ?", (token_hash,))
+    return None
+
+
+def create_auth_response(user_id, email, status=200):
+    token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    expires_at = (
+        datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=AUTH_SESSION_DAYS)
+    ).isoformat()
+    with sqlite3.connect(SQLITE_PATH) as conn:
+        conn.execute("DELETE FROM auth_sessions WHERE expires_at <= ?", (datetime.datetime.now(datetime.timezone.utc).isoformat(),))
+        conn.execute(
+            "INSERT INTO auth_sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)",
+            (token_hash, user_id, expires_at),
+        )
+    response = jsonify(user={"id": user_id, "email": email})
+    response.set_cookie(
+        AUTH_COOKIE,
+        token,
+        max_age=AUTH_SESSION_DAYS * 24 * 60 * 60,
+        httponly=True,
+        secure=request.is_secure,
+        samesite="Lax",
+        path="/",
+    )
+    response.status_code = status
+    return response
 
 
 # --------------------------------------------------------------------------
@@ -555,7 +638,73 @@ def generate_plan():
 # --------------------------------------------------------------------------
 # Saved plans (MongoDB)
 # --------------------------------------------------------------------------
+@app.post("/api/auth/register")
+def register():
+    d = request.get_json(silent=True) or {}
+    if not isinstance(d, dict):
+        return jsonify(error="Enter a valid email address and password."), 400
+    email = str(d.get("email") or "").strip().lower()
+    password = d.get("password")
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email) or len(email) > 254:
+        return jsonify(error="Enter a valid email address."), 400
+    if not isinstance(password, str) or not 8 <= len(password) <= 128:
+        return jsonify(error="Password must be between 8 and 128 characters."), 400
+
+    user_id = uuid.uuid4().hex
+    password_hash = hash_password(password)
+    created_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    try:
+        with sqlite3.connect(SQLITE_PATH) as conn:
+            conn.execute(
+                "INSERT INTO accounts (id, email, password_hash, created_at) VALUES (?, ?, ?, ?)",
+                (user_id, email, password_hash, created_at),
+            )
+    except sqlite3.IntegrityError:
+        return jsonify(error="An account with this email already exists. Please sign in instead."), 409
+    return create_auth_response(user_id, email, status=201)
+
+
+@app.post("/api/auth/login")
+def login():
+    d = request.get_json(silent=True) or {}
+    if not isinstance(d, dict):
+        return jsonify(error="Invalid email or password."), 400
+    email = str(d.get("email") or "").strip().lower()
+    password = d.get("password")
+    if not email or len(email) > 254 or not isinstance(password, str) or len(password) > 128:
+        return jsonify(error="Invalid email or password."), 401
+    with sqlite3.connect(SQLITE_PATH) as conn:
+        conn.row_factory = sqlite3.Row
+        account = conn.execute(
+            "SELECT id, email, password_hash FROM accounts WHERE email = ?",
+            (email,),
+        ).fetchone()
+    if not account or not verify_password(password, account["password_hash"]):
+        return jsonify(error="Invalid email or password."), 401
+    return create_auth_response(account["id"], account["email"])
+
+
+@app.get("/api/auth/me")
+def auth_me():
+    return jsonify(user=authenticated_user())
+
+
+@app.post("/api/auth/logout")
+def logout():
+    token = request.cookies.get(AUTH_COOKIE, "")
+    if token:
+        token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        with sqlite3.connect(SQLITE_PATH) as conn:
+            conn.execute("DELETE FROM auth_sessions WHERE token_hash = ?", (token_hash,))
+    response = jsonify(ok=True)
+    response.delete_cookie(AUTH_COOKIE, path="/", httponly=True, samesite="Lax")
+    return response
+
+
 def get_user_id():
+    account = authenticated_user()
+    if account:
+        return "account-" + account["id"]
     uid = request.headers.get("X-User-Id", "")
     if not re.fullmatch(r"[A-Za-z0-9_\-]{8,64}", uid):
         abort(400, description="Missing or invalid X-User-Id header.")
